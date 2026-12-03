@@ -135,6 +135,24 @@ def _split(split, planes, zp):
     return [list(range(i, j)) for i, j in zip(b[:-1], b[1:])], [starts[i] for i in b[:-1]]
 
 
+def _forward(z, *ys):
+    """
+    Runs [(z, *ys), ...] of a polyline, keeping only where it reaches beyond every earlier z:
+    drops virtual retraces and re-propagation over already drawn space.
+    """
+    runs, cur, zmax = [], [], -np.inf
+    for k, zk in enumerate(z):
+        if zk < zmax - 1e-9:
+            runs, cur = runs + [cur] if cur else runs, []
+            continue
+        if not cur and k and z[k - 1] < zmax < zk:  # resume where the path passes zmax
+            f = (zmax - z[k - 1]) / (zk - z[k - 1])
+            cur.append([zmax] + [y[k - 1] + f * (y[k] - y[k - 1]) for y in ys])
+        cur.append([zk] + [y[k] for y in ys])
+        zmax = max(zmax, zk)
+    return [np.array(r).T for r in runs + [cur] if r]
+
+
 def _interp(a, zp, i, z):
     """Value of per-plane array a at distance z on the segment from plane i - 1 to plane i."""
     f = (z - zp[i - 1]) / (zp[i] - zp[i - 1]) if zp[i] != zp[i - 1] else 1.0
@@ -448,14 +466,15 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
         # beams: filled outline between the upper and lower rays
         for j, (t, (up, lo)) in enumerate(zip(tilts, beams)):
             c = COLORS[j % len(COLORS)]
-            fig.add_scatter(x=np.r_[zline, zline[::-1]], y=np.r_[up, lo[::-1]], fill='toself',
-                            fillcolor=c, opacity=0.15, line_width=0, hoverinfo='skip', showlegend=False,
-                            xaxis=xa, yaxis=ya)
-            for yy in (up, lo):
-                fig.add_scatter(x=zline, y=yy, mode='lines', line=dict(color=c, width=2), hoverinfo='skip',
-                                name=f'tilt {t}″' + (f' (×{exaggerate:g} in trace)' if exaggerate != 1 else ''),
-                                legendgroup=str(j), xaxis=xa, yaxis=ya,
-                                showlegend=k == 0 and len(tilts) > 1 and yy is up)
+            for n, (zr, ur, lr) in enumerate(_forward(zline, up, lo)):
+                fig.add_scatter(x=np.r_[zr, zr[::-1]], y=np.r_[ur, lr[::-1]], fill='toself',
+                                fillcolor=c, opacity=0.15, line_width=0, hoverinfo='skip', showlegend=False,
+                                xaxis=xa, yaxis=ya)
+                for yy in (ur, lr):
+                    fig.add_scatter(x=zr, y=yy, mode='lines', line=dict(color=c, width=2), hoverinfo='skip',
+                                    name=f'tilt {t}″' + (f' (×{exaggerate:g} in trace)' if exaggerate != 1 else ''),
+                                    legendgroup=str(j), xaxis=xa, yaxis=ya,
+                                    showlegend=k == 0 and n == 0 and len(tilts) > 1 and yy is ur)
 
         # optic symbols
         top, texts, shown, info, zprev = h, [], [], [], x0
