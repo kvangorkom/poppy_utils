@@ -29,7 +29,8 @@ import astropy.units as u
 import numpy as np
 import poppy
 from matplotlib import colormaps
-from PIL import Image
+from PIL import Image, ImageDraw
+from scipy.ndimage import binary_erosion
 
 from .toml_optical_system import OpticalModel, load_optical_system_into_model
 
@@ -105,21 +106,36 @@ def _next_focus(z, ym, virtual, i):
 
 
 def _split(split, planes, zp):
-    """Panels [[plane indices], ...] starting at the given planes: index, name, or z (Quantity)."""
+    """
+    Panels [[plane indices], ...] starting at the given planes (index or name) or at a distance
+    along the axis (Quantity), and the distance [m] each panel starts at (None: at a plane).
+    """
     names = [[p.name] + [c.name for c in _parts(p)] for p, _, _ in planes]
-    starts = {0}
+    starts = {0: None}
     for s in split:
-        if isinstance(s, u.Quantity):
-            starts.add(int(np.argmax(zp >= s.to_value(u.m) - 1e-9)))
+        if isinstance(s, u.Quantity):  # cut the segment that contains z
+            z = s.to_value(u.m)
+            after = np.nonzero(zp >= z)[0]
+            if not len(after) or after[0] == 0:
+                raise ValueError(f'split: {s} is outside the optical system')
+            starts[after[0]] = z
         elif isinstance(s, str):
             i = next((i for i, n in enumerate(names) if s in n), None)
             if i is None:
                 raise ValueError(f'split: no plane named {s!r}')
-            starts.add(i)
+            starts.setdefault(i, None)
+        elif isinstance(s, (int, np.integer)):
+            starts.setdefault(int(s) % len(planes), None)
         else:
-            starts.add(int(s) % len(planes))
+            raise TypeError(f'split: {s!r} is not a plane index, a plane name or a distance (astropy Quantity)')
     b = sorted(starts) + [len(planes)]
-    return [list(range(i, j)) for i, j in zip(b[:-1], b[1:])]
+    return [list(range(i, j)) for i, j in zip(b[:-1], b[1:])], [starts[i] for i in b[:-1]]
+
+
+def _interp(a, zp, i, z):
+    """Value of per-plane array a at distance z on the segment from plane i - 1 to plane i."""
+    f = (z - zp[i - 1]) / (zp[i] - zp[i - 1]) if zp[i] != zp[i - 1] else 1.0
+    return a[i - 1] + f * (a[i] - a[i - 1])
 
 
 def _panels(systems, planes, extent, split_ratio):
@@ -191,12 +207,32 @@ def _stagger(z, labels, units_per_px):
     return rows
 
 
-def _image(v, cmap, mask=None, bg=(0.94, 0.94, 0.95)):
-    """PIL image of values v in [0, 1] (masked-out pixels in bg), array origin at the bottom."""
+def _image(v, cmap, mask=None, circles=(), size=320, bg=(0.94, 0.94, 0.95)):
+    """
+    PIL image (resampled to `size` pixels) of values v in [0, 1] (masked-out pixels in bg), array
+    origin at the bottom, with dashed circles [(y, x, radius [pix of v], color), ...].
+    """
     rgb = colormaps[cmap](np.clip(v, 0, 1))[..., :3]
     if mask is not None:
         rgb[~mask] = bg
-    return Image.fromarray(np.flipud((255 * rgb).astype(np.uint8)))
+    img = Image.fromarray(np.flipud((255 * rgb).astype(np.uint8)))
+    k = size / max(img.size)  # resample to a fixed size: keeps static exports light
+    img = img.resize((round(k * img.width), round(k * img.height)), Image.NEAREST if k > 1 else Image.BOX)
+    draw = ImageDraw.Draw(img)
+    for y, x, r, color in circles:
+        y = v.shape[0] - 1 - y  # flipped
+        box = [k * (x - r + 0.5), k * (y - r + 0.5), k * (x + r + 0.5), k * (y + r + 0.5)]
+        for a in range(0, 360, 15):
+            draw.arc(box, a, a + 9, fill=color, width=3)
+    return img
+
+
+def _footprint(im):
+    """Centroid (y, x) and radius sqrt(2 <r^2>) [pix] of a beam, over pixels above 1e-3 of its peak."""
+    w = np.where(im > 1e-3 * im.max(), im, 0)
+    y, x = np.indices(im.shape)
+    cy, cx = (w * y).sum() / w.sum(), (w * x).sum() / w.sum()
+    return cy, cx, np.sqrt(2 * (w * ((y - cy) ** 2 + (x - cx) ** 2)).sum() / w.sum())
 
 
 def _jones_phasor(j):
@@ -231,32 +267,41 @@ def _maps(parts, wf, shape):
 
 def _thumbs(wfs, parts, kinds, floor=1e-4):
     """
-    Thumbnails of one plane as (image, note or None), in the order of `kinds`: the intensity of
-    each wavefront in wfs (one per tilt, normalized to the brightest, log-stretched), and/or the
-    OPD and transmission of `parts`. All share one crop around the beams, so shifts show.
+    Thumbnails of one plane, in the order of `kinds`: the intensity of each wavefront in wfs (one
+    per tilt, normalized to the brightest, log-stretched), and/or the OPD and transmission of
+    `parts` over the optic (transmission > 0), with each beam's footprint as a dashed circle and
+    the color scale set by the illuminated part. All share one crop around the beams.
     """
     ims = [_np(w.intensity).astype(float) for w in wfs]
     total = sum(ims)
     rows, cols = np.nonzero(total > 1e-3 * total.max())
     half = int(0.6 * max(np.ptp(rows), np.ptp(cols))) + 8
-    cy, cx = (rows.min() + rows.max()) // 2, (cols.min() + cols.max()) // 2
-    crop = np.s_[max(cy - half, 0):cy + half, max(cx - half, 0):cx + half]
+    y0, x0 = max((rows.min() + rows.max()) // 2 - half, 0), max((cols.min() + cols.max()) // 2 - half, 0)
+    crop = np.s_[y0:y0 + 2 * half, x0:x0 + 2 * half]
     peak = max(im.max() for im in ims)
+    out = []
     if set(kinds) - {'intensity'}:
         t, opd = (a[crop] for a in _maps(parts, wfs[0], ims[0].shape))
-    out = []
+        feet = [(y - y0, x - x0, r, COLORS[j % len(COLORS)]) for j, (y, x, r) in enumerate(map(_footprint, ims))]
+        yy, xx = np.indices(t.shape)
+        optic = t > 0 if (t > 0).any() else np.ones_like(t, bool)
+        inner = binary_erosion(optic, iterations=2)  # without the (partially transmitting) edge pixels
+        lit = inner & np.any([(yy - y) ** 2 + (xx - x) ** 2 <= r ** 2 for y, x, r, _ in feet], axis=0)
+        lit = lit if lit.any() else (inner if inner.any() else optic)
     for kind in kinds:
         if kind == 'intensity':
-            out += [(_image(1 + np.log10(np.clip(im[crop] / peak, floor, 1)) / -np.log10(floor), 'inferno'), None)
+            out += [_image(1 + np.log10(np.clip(im[crop] / peak, floor, 1)) / -np.log10(floor), 'inferno')
                     for im in ims]
-        elif kind == 'transmission':
-            out.append((_image(t, 'cividis'), None))
-        else:  # OPD within the clear aperture, mean removed
-            m = t > 0 if (t > 0).any() else np.ones_like(t, bool)
-            o = opd - opd[m].mean()
-            lim = np.abs(o[m]).max()
-            note = f'{1e9 * o[m].std():.2g} nm rms, ±{1e9 * lim:.2g}' if lim > 1e-12 else 'flat'
-            out.append((_image(0.5 + o / (2 * max(lim, 1e-12)), 'RdBu_r', m), note))
+            continue
+        if kind == 'transmission':
+            v, lo, hi, tol = t, t[lit].min(), t[lit].max(), 1e-6
+        else:  # mean removed, symmetric about zero
+            v = opd - opd[lit].mean()
+            hi = np.abs(v[lit]).max()
+            lo, tol = -hi, 1e-13
+        flat = v if kind == 'transmission' else np.full(v.shape, 0.5)  # uniform: absolute transmission
+        scaled = (v - lo) / (hi - lo) if hi - lo > tol else flat
+        out.append(_image(scaled, 'cividis' if kind == 'transmission' else 'RdBu_r', optic, feet))
     return out
 
 
@@ -286,9 +331,10 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
         planes, beneath their panel.
     thumbnail_kind : str or list of str
         Thumbnail rows: 'intensity' (one row per tilt, normalized to the brightest
-        tilt at each plane), 'opd' (OPD of the element's optics, without lens power,
-        mean removed) and/or 'transmission' (amplitude), sampled on the wavefront at
-        the plane.
+        tilt at each plane), 'opd' (OPD of the element's optics, without lens power)
+        and/or 'transmission' (amplitude), sampled on the wavefront at the plane. Maps
+        show each tilt's beam footprint (dashed) and are color-scaled to the illuminated
+        part of the optic (OPD: mean removed, symmetric about zero).
     labels : list of str, optional
         Label only the elements containing these planes. Default: label every element.
     rename : dict, optional
@@ -301,9 +347,9 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
     split_ratio : float
         Start a new panel when a subsystem's beam size differs by more than this factor.
     split : list, optional
-        Start a new panel at each of these planes instead: an index into the
-        flattened plane list (shown on hover as #), a plane name, or a distance
-        along the axis (astropy Quantity). Overrides split_ratio.
+        Start a new panel at each of these instead: a plane, as an index into the
+        flattened plane list (shown on hover as #) or a name, or a distance along
+        the axis (astropy Quantity), where the beam is cut. Overrides split_ratio.
 
     Returns
     -------
@@ -336,7 +382,11 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
              for i, (p, d, _) in enumerate(planes)
              if d is not None or p.planetype == poppy.optics.PlaneType.image}  # skip Fraunhofer pupils
     virtual[[i for i, (_, d, _) in enumerate(planes) if d is None]] = False  # placed at a real focus
-    panels = _split(split, planes, zp) if split is not None else _panels(systems, planes, extent, split_ratio)
+    if split is not None:
+        panels, cuts = _split(split, planes, zp)
+    else:
+        panels = _panels(systems, planes, extent, split_ratio)
+        cuts = [None] * len(panels)
 
     # elements: planes at the same z in a panel, ascending z
     elements = []
@@ -352,16 +402,17 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
         [i for i in g if not virtual[i]] or g)
     sel = [[(z, g, pick(g)[-1]) for z, g in els if thumbnails and pick(g)] for els in elements]
     wfs = [model.run_mono(wavelength=wavelength, tiptilt=t, return_intermediates=True)[1]
-           for t in (tilts if 'intensity' in kinds else tilts[:1])] if any(sel) else []
+           for t in tilts] if any(sel) else []
     tags = [tag for k in kinds for tag in ([(f'{t}″', COLORS[j % len(COLORS)]) for j, t in enumerate(tilts)]
                                            if k == 'intensity' and len(tilts) > 1 else [(KINDS[k], INK)])]
 
-    # vertical layout in pixels, top to bottom
+    # vertical layout in pixels, top to bottom; thumbnails no taller than their slot is wide
+    thumb_px = [min(THUMB_PX, 0.9 * (width - 100) / max(len(s), 1)) for s in sel]
     rows_px, y = [], 0
     for k in range(len(panels)):
         y += GAP_PX if k else 0
         rows_px.append([y, y + PANEL_PX])
-        y += PANEL_PX + (THUMB_GAP_PX + CAPTION_PX + len(tags) * (THUMB_PX + ROW_GAP_PX) if sel[k] else 0)
+        y += PANEL_PX + (THUMB_GAP_PX + CAPTION_PX + len(tags) * (thumb_px[k] + ROW_GAP_PX) if sel[k] else 0)
     total, top_px = y, 70 + (20 if len(panels) > 1 else 0)
     paper = lambda px: 1 - px / total  # noqa: E731
 
@@ -369,20 +420,32 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
     for k, (idx, els) in enumerate(zip(panels, elements)):
         xa, ya = ('x', 'y') if k == 0 else (f'x{k + 1}', f'y{k + 1}')
         line = list(range(max(idx[0] - 1, 0), idx[-1] + 1))  # include the incoming segment
-        zs = np.r_[zp[line], [z for z, _ in els]]
+        cut0, cut1 = cuts[k], cuts[k + 1] if k + 1 < len(panels) else None
+
+        def along(a):  # per-plane values along this panel's beam path, cut at split distances
+            v = list(a[line])
+            if cut0 is not None:
+                v[0] = _interp(a, zp, idx[0], cut0)
+            if cut1 is not None:
+                v.append(_interp(a, zp, idx[-1] + 1, cut1))
+            return np.array(v)
+
+        zline = along(zp)
+        beams = [(1e3 * along(yc + ym), 1e3 * along(yc - ym)) for ym, yc in rays]
+        zs = np.r_[zline, [z for z, _ in els]]
         x0, x1 = zs.min(), zs.max()
         span = x1 - x0
         x0, x1 = x0 - 0.04 * span, x1 + 0.05 * span
-        h = 1.25e3 * extent[line].max()  # glyph half-height [mm]
+        h = 1.25 * np.abs(beams).max()  # glyph half-height [mm]
 
         # beams: filled outline between the upper and lower rays
-        for j, (t, (ym, yc)) in enumerate(zip(tilts, rays)):
-            c, up, lo = COLORS[j % len(COLORS)], 1e3 * (yc + ym)[line], 1e3 * (yc - ym)[line]
-            fig.add_scatter(x=np.r_[zp[line], zp[line][::-1]], y=np.r_[up, lo[::-1]], fill='toself',
+        for j, (t, (up, lo)) in enumerate(zip(tilts, beams)):
+            c = COLORS[j % len(COLORS)]
+            fig.add_scatter(x=np.r_[zline, zline[::-1]], y=np.r_[up, lo[::-1]], fill='toself',
                             fillcolor=c, opacity=0.15, line_width=0, hoverinfo='skip', showlegend=False,
                             xaxis=xa, yaxis=ya)
             for yy in (up, lo):
-                fig.add_scatter(x=zp[line], y=yy, mode='lines', line=dict(color=c, width=2), hoverinfo='skip',
+                fig.add_scatter(x=zline, y=yy, mode='lines', line=dict(color=c, width=2), hoverinfo='skip',
                                 name=f'tilt {t}″' + (f' (×{exaggerate:g} in trace)' if exaggerate != 1 else ''),
                                 legendgroup=str(j), xaxis=xa, yaxis=ya,
                                 showlegend=k == 0 and len(tilts) > 1 and yy is up)
@@ -446,9 +509,10 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
             b0 = rows_px[k][1] + THUMB_GAP_PX
             slot = (x1 - x0) / len(sel[k])
             nchar = max(int(slot / (x1 - x0) * (width - 100) / CHAR_PX), 3)  # label length that fits a slot
-            row_top = lambda r: b0 + CAPTION_PX + r * (THUMB_PX + ROW_GAP_PX)  # noqa: E731
+            tpx = thumb_px[k]
+            row_top = lambda r: b0 + CAPTION_PX + r * (tpx + ROW_GAP_PX)  # noqa: E731
             for r, (tag, c) in enumerate(tags if len(tags) > 1 else []):  # row tags, left of the rows
-                fig.add_annotation(x=0, y=paper(row_top(r) + THUMB_PX / 2), xref='paper', yref='paper',
+                fig.add_annotation(x=0, y=paper(row_top(r) + tpx / 2), xref='paper', yref='paper',
                                    text=tag, textangle=-90, showarrow=False, xanchor='right', xshift=-8,
                                    font=dict(size=11, color=c))
             for j, (z, g, i) in enumerate(sel[k]):
@@ -458,14 +522,10 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
                 text = text if len(text) <= nchar else text[:nchar - 1] + '…'
                 ims = [next((w for w in ws if w.location.split(' ', 1)[-1] == name), ws[i]) for ws in wfs]
                 parts = [c for j in g if virtual[j] == virtual[i] for c in _parts(planes[j][0])]
-                for r, (im, note) in enumerate(_thumbs(ims, parts, kinds)):
+                for r, im in enumerate(_thumbs(ims, parts, kinds)):
                     fig.add_layout_image(source=im, xref=xa, yref='paper', x=xc, y=paper(row_top(r)),
-                                         sizex=0.9 * slot, sizey=THUMB_PX / total, xanchor='center',
+                                         sizex=0.9 * slot, sizey=tpx / total, xanchor='center',
                                          yanchor='top', sizing='contain', layer='above')
-                    if note:
-                        fig.add_annotation(x=xc, y=paper(row_top(r) + THUMB_PX), xref=xa, yref='paper', text=note,
-                                           showarrow=False, yanchor='bottom', font_size=9,
-                                           bgcolor='rgba(255,255,255,0.75)')
                 fig.add_annotation(x=xc, y=paper(b0), xref=xa, yref='paper', text=text, hovertext=name,
                                    showarrow=False, yanchor='top', font_size=11)
                 fig.add_shape(type='line', x0=z, y0=paper(rows_px[k][1] + 25), x1=xc, y1=paper(b0 - 2),
