@@ -291,9 +291,10 @@ def _thumbs(wfs, parts, kinds, radius, floor=1e-4):
     per tilt, normalized to the brightest, log-stretched), and/or the OPD and transmission of
     `parts` over the optic (transmission > 0), with each beam's footprint (traced radius [m],
     centered on its intensity centroid) as a dashed circle and the color scale set by the
-    illuminated part. All share one crop around the beams.
+    illuminated part. All share one crop around the beams. Detectors get no maps (None).
     """
     ims = [_np(w.intensity).astype(float) for w in wfs]
+    detector = any(isinstance(p, poppy.Detector) for p in parts)
     total = sum(ims)
     rows, cols = np.nonzero(total > 1e-3 * total.max())
     half = int(0.6 * max(np.ptp(rows), np.ptp(cols))) + 8
@@ -301,7 +302,7 @@ def _thumbs(wfs, parts, kinds, radius, floor=1e-4):
     crop = np.s_[y0:y0 + 2 * half, x0:x0 + 2 * half]
     peak = max(im.max() for im in ims)
     out = []
-    if set(kinds) - {'intensity'}:
+    if set(kinds) - {'intensity'} and not detector:
         t, opd = (a[crop] for a in _maps(parts, wfs[0], ims[0].shape))
         try:  # footprints only on planes sampled in length units (not image planes in angle units)
             r = radius / wfs[0].pixelscale.to_value(u.m / u.pixel)
@@ -317,6 +318,9 @@ def _thumbs(wfs, parts, kinds, radius, floor=1e-4):
         if kind == 'intensity':
             out += [_image(1 + np.log10(np.clip(im[crop] / peak, floor, 1)) / -np.log10(floor), 'viridis')
                     for im in ims]
+            continue
+        if detector:
+            out.append(None)
             continue
         if kind == 'transmission':
             v, lo, hi, tol = t, t[lit].min(), t[lit].max(), 1e-6
@@ -549,6 +553,8 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
                 ims = [next((w for w in ws if w.location.split(' ', 1)[-1] == name), ws[i]) for ws in wfs]
                 parts = [c for j in g if virtual[j] == virtual[i] for c in _parts(planes[j][0])]
                 for r, im in enumerate(_thumbs(ims, parts, kinds, abs(rays[0][0][i]))):
+                    if im is None:
+                        continue
                     fig.add_layout_image(source=im, xref=xa, yref='paper', x=xc, y=paper(row_top(r)),
                                          sizex=0.9 * slot, sizey=tpx / total, xanchor='center',
                                          yanchor='top', sizing='contain', layer='above')
