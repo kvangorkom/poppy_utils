@@ -42,7 +42,7 @@ except ImportError as err:
     raise ImportError('poppy_utils.layout requires plotly (and kaleido for PDF export): '
                       'pip install plotly kaleido') from err
 
-COLORS = ['#e63946', '#1d7fd1', '#2a9d8f', '#f4a261', '#8e5bd6']  # one per tip/tilt
+COLORS = ['#e63946', '#f77f00', '#2a9d8f', '#1d7fd1', '#8e5bd6']  # one per tip/tilt
 INK, VIRTUAL, DETECTOR = '#2b2d42', '#a0a3b1', '#3d5a98'
 PANEL_PX, THUMB_PX, GAP_PX, THUMB_GAP_PX = 300, 172, 90, 45  # vertical layout, in pixels
 CAPTION_PX, ROW_GAP_PX = 18, 6  # thumbnail caption height and spacing between thumbnail rows
@@ -249,8 +249,8 @@ def _image(v, cmap, mask=None, circles=(), size=320, bg=(0.94, 0.94, 0.95)):
 
 
 def _centroid(im):
-    """Intensity centroid (y, x) [pix] over pixels above 1e-3 of the peak."""
-    w = np.where(im > 1e-3 * im.max(), im, 0)
+    """Intensity centroid (y, x) [pix] of the beam core (above 1% of the peak, ignoring faint halos)."""
+    w = np.where(im > 1e-2 * im.max(), im, 0)
     y, x = np.indices(im.shape)
     return (w * y).sum() / w.sum(), (w * x).sum() / w.sum()
 
@@ -285,30 +285,44 @@ def _maps(parts, wf, shape):
     return t, opd
 
 
+def _intermediate(ws, name, i):
+    """The intermediate wavefront at plane `name` (the match nearest index i, else ws[i])."""
+    matches = [k for k, w in enumerate(ws) if w.location.split(' ', 1)[-1] == name]
+    return ws[min(matches, key=lambda k: abs(k - i))] if matches else ws[i]
+
+
 def _thumbs(wfs, parts, kinds, radius, floor=1e-4):
     """
     Thumbnails of one plane, in the order of `kinds`: the intensity of each wavefront in wfs (one
     per tilt, normalized to the brightest, log-stretched), and/or the OPD and transmission of
     `parts` over the optic (transmission > 0), with each beam's footprint (traced radius [m],
     centered on its intensity centroid) as a dashed circle and the color scale set by the
-    illuminated part. All share one crop around the beams. Detectors get no maps (None).
+    illuminated part. All share one crop: around the footprints and the optic's aperture (if
+    finite) when maps are shown, else around the beams. Detectors get no maps (None).
     """
     ims = [_np(w.intensity).astype(float) for w in wfs]
-    detector = any(isinstance(p, poppy.Detector) for p in parts)
-    total = sum(ims)
-    rows, cols = np.nonzero(total > 1e-3 * total.max())
-    half = int(0.6 * max(np.ptp(rows), np.ptp(cols))) + 8
-    y0, x0 = max((rows.min() + rows.max()) // 2 - half, 0), max((cols.min() + cols.max()) // 2 - half, 0)
-    crop = np.s_[y0:y0 + 2 * half, x0:x0 + 2 * half]
-    peak = max(im.max() for im in ims)
-    out = []
-    if set(kinds) - {'intensity'} and not detector:
-        t, opd = (a[crop] for a in _maps(parts, wfs[0], ims[0].shape))
+    total, peak = sum(ims), max(im.max() for im in ims)
+    maps = bool(set(kinds) - {'intensity'}) and not any(isinstance(p, poppy.Detector) for p in parts)
+    boxes = [np.nonzero(total > 1e-3 * total.max())]  # [(rows, cols)] to frame
+    if maps:
+        t, opd = _maps(parts, wfs[0], ims[0].shape)
         try:  # footprints only on planes sampled in length units (not image planes in angle units)
             r = radius / wfs[0].pixelscale.to_value(u.m / u.pixel)
-            feet = [(y - y0, x - x0, r, COLORS[j % len(COLORS)]) for j, (y, x) in enumerate(map(_centroid, ims))]
+            feet = [(y, x, r, COLORS[j % len(COLORS)]) for j, (y, x) in enumerate(map(_centroid, ims))]
         except u.UnitsError:
             feet = []
+        if feet and r > 4:
+            boxes = [([y - r, y + r], [x - r, x + r]) for y, x, r, _ in feet]
+            edge = np.r_[t[0], t[-1], t[:, 0], t[:, -1]]
+            boxes += [np.nonzero(t > 0)] if (t > 0).any() and not (edge > 0).any() else []
+    rows, cols = np.concatenate([b[0] for b in boxes]), np.concatenate([b[1] for b in boxes])
+    half = int(0.6 * max(np.ptp(rows), np.ptp(cols))) + 8
+    y0, x0 = max(int(rows.min() + rows.max()) // 2 - half, 0), max(int(cols.min() + cols.max()) // 2 - half, 0)
+    crop = np.s_[y0:y0 + 2 * half, x0:x0 + 2 * half]
+    out = []
+    if maps:
+        t, opd = t[crop], opd[crop]
+        feet = [(y - y0, x - x0, r, c) for y, x, r, c in feet]
         yy, xx = np.indices(t.shape)
         optic = t > 0 if (t > 0).any() else np.ones_like(t, bool)
         inner = binary_erosion(optic, iterations=2)  # without the (partially transmitting) edge pixels
@@ -319,7 +333,7 @@ def _thumbs(wfs, parts, kinds, radius, floor=1e-4):
             out += [_image(1 + np.log10(np.clip(im[crop] / peak, floor, 1)) / -np.log10(floor), 'inferno')
                     for im in ims]
             continue
-        if detector:
+        if not maps:  # detector
             out.append(None)
             continue
         if kind == 'transmission':
@@ -550,7 +564,7 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
                 name = planes[i][0].name
                 text = (rename or {}).get(name, texts[els.index((z, g))] if thumbnails is True else name)
                 text = text if len(text) <= nchar else text[:nchar - 1] + '…'
-                ims = [next((w for w in ws if w.location.split(' ', 1)[-1] == name), ws[i]) for ws in wfs]
+                ims = [_intermediate(ws, name, i) for ws in wfs]
                 parts = [c for j in g if virtual[j] == virtual[i] for c in _parts(planes[j][0])]
                 for r, im in enumerate(_thumbs(ims, parts, kinds, abs(rays[0][0][i]))):
                     if im is None:
