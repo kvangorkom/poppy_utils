@@ -42,7 +42,7 @@ except ImportError as err:
     raise ImportError('poppy_utils.layout requires plotly (and kaleido for PDF export): '
                       'pip install plotly kaleido') from err
 
-COLORS = ['#e63946', '#f77f00', '#2a9d8f', '#1d7fd1', '#8e5bd6']  # one per tip/tilt
+COLORS = ['#c2185b', '#f77f00', '#2a9d8f', '#1d7fd1', '#8e5bd6']  # one per tip/tilt
 INK, VIRTUAL, DETECTOR = '#2b2d42', '#a0a3b1', '#3d5a98'
 PANEL_PX, THUMB_PX, GAP_PX, THUMB_GAP_PX = 300, 172, 90, 45  # vertical layout, in pixels
 CAPTION_PX, ROW_GAP_PX = 18, 6  # thumbnail caption height and spacing between thumbnail rows
@@ -243,7 +243,8 @@ def _image(v, cmap, mask=None, circles=(), size=320, bg=(0.94, 0.94, 0.95)):
     for y, x, r, color in circles:
         y = v.shape[0] - 1 - y  # flipped
         box = [k * (x - r + 0.5), k * (y - r + 0.5), k * (x + r + 0.5), k * (y + r + 0.5)]
-        for a in range(0, 360, 15):
+        for a in range(0, 360, 15):  # dark-edged dashes, visible on any map
+            draw.arc([box[0] - 1, box[1] - 1, box[2] + 1, box[3] + 1], a, a + 9, fill=INK, width=5)
             draw.arc(box, a, a + 9, fill=color, width=3)
     return img
 
@@ -297,8 +298,9 @@ def _thumbs(wfs, parts, kinds, radius, floor=1e-4):
     per tilt, normalized to the brightest, log-stretched), and/or the OPD and transmission of
     `parts` over the optic (transmission > 0), with each beam's footprint (traced radius [m],
     centered on its intensity centroid) as a dashed circle and the color scale set by the
-    illuminated part. All share one crop: around the footprints and the optic's aperture (if
-    finite) when maps are shown, else around the beams. Detectors get no maps (None).
+    illuminated part. All share one crop, centered on the optical axis (array center) so beam
+    offsets show: it frames the footprints and the optic's aperture (if finite) when maps are
+    shown, else the beams. Detectors get no maps (None).
     """
     ims = [_np(w.intensity).astype(float) for w in wfs]
     total, peak = sum(ims), max(im.max() for im in ims)
@@ -316,9 +318,10 @@ def _thumbs(wfs, parts, kinds, radius, floor=1e-4):
             edge = np.r_[t[0], t[-1], t[:, 0], t[:, -1]]
             boxes += [np.nonzero(t > 0)] if (t > 0).any() and not (edge > 0).any() else []
     rows, cols = np.concatenate([b[0] for b in boxes]), np.concatenate([b[1] for b in boxes])
-    half = int(0.6 * max(np.ptp(rows), np.ptp(cols))) + 8
-    y0, x0 = max(int(rows.min() + rows.max()) // 2 - half, 0), max(int(cols.min() + cols.max()) // 2 - half, 0)
-    crop = np.s_[y0:y0 + 2 * half, x0:x0 + 2 * half]
+    cy, cx = ims[0].shape[0] // 2, ims[0].shape[1] // 2  # optical axis
+    half = int(1.2 * max(np.abs(rows - cy).max(), np.abs(cols - cx).max())) + 8
+    y0, x0 = max(cy - half, 0), max(cx - half, 0)
+    crop = np.s_[y0:cy + half, x0:cx + half]
     out = []
     if maps:
         t, opd = t[crop], opd[crop]
@@ -379,10 +382,12 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
         show each tilt's beam footprint (dashed) and are color-scaled to the illuminated
         part of the optic (OPD: mean removed, symmetric about zero).
     labels : list of str, optional
-        Label only the elements containing these planes. Default: label every element.
+        Label only these elements, given by their default label or the name of any
+        plane or sub-optic in them. Default: label every element.
     rename : dict, optional
-        Custom label text for the elements containing these planes, e.g.
-        {'OAP1_power': 'OAP 1', 'VVC': 'Vortex'}. Also used for thumbnail captions.
+        Custom label text for elements, keyed like `labels`, e.g.
+        {'OAP1_power': 'OAP 1', 'DM / pre-VVC pupil ZWFE …': 'DM'}. Also used for
+        thumbnail captions.
     filename : str, optional
         Save to .html, or to any static format kaleido writes (.pdf, .png, .svg).
     title, width
@@ -495,7 +500,7 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
                                     showlegend=k == 0 and n == 0 and len(tilts) > 1 and yy is ur)
 
         # optic symbols
-        top, texts, shown, info, zprev = h, [], [], [], x0
+        top, texts, renamed, shown, info, zprev = h, [], [], [], [], x0
         for z, g in els:
             parts = [c for i in g for c in _parts(planes[i][0])]
             color = VIRTUAL if virtual[g].all() else INK
@@ -506,8 +511,10 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
                 top = max([top] + [abs(v) for v in glyph.y if v is not None])
             i = g[-1]
             names = [planes[j][0].name for j in g]
-            texts.append(next((rename[n] for n in names if n in (rename or {})), _label(names)))
-            shown.append(labels is None or any(n in labels for n in names))
+            keys = [_label(names)] + names + [c.name for c in parts]  # what labels/rename may refer to
+            texts.append(next((rename[n] for n in keys if n in (rename or {})), keys[0]))
+            renamed.append(any(n in (rename or {}) for n in keys))
+            shown.append(labels is None or any(n in labels for n in keys))
             lines = [f'<b>{texts[-1]}</b>' + (' (virtual)' if color == VIRTUAL else ''),
                      '<br>'.join(f'#{j} {planes[j][0].name} ({type(planes[j][0]).__name__})' for j in g),
                      f'z = {z:.4f} m (Δz = {z - zprev:.4f} m)', f'beam D ≈ {2e3 * abs(rays[0][0][i]):.3f} mm']
@@ -562,7 +569,8 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
             for j, (z, g, i) in enumerate(sel[k]):
                 xc = x0 + (j + 0.5) * slot
                 name = planes[i][0].name
-                text = (rename or {}).get(name, texts[els.index((z, g))] if thumbnails is True else name)
+                n = els.index((z, g))
+                text = texts[n] if thumbnails is True or renamed[n] else name
                 text = text if len(text) <= nchar else text[:nchar - 1] + '…'
                 ims = [_intermediate(ws, name, i) for ws in wfs]
                 parts = [c for j in g if virtual[j] == virtual[i] for c in _parts(planes[j][0])]
