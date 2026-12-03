@@ -2,15 +2,16 @@
 Unfolded layout visualization for poppy Fresnel optical systems.
 
 The beam is drawn from a paraxial thin-lens trace of the marginal ray (clipped by
-circular apertures) and the chief ray, so it is an approximate, geometric outline.
-Optional intensity thumbnails come from a monochromatic propagation via
-OpticalModel.run_mono.
+circular and rectangular apertures) and the chief ray, so it is an approximate,
+geometric outline; apertures that define or clip the beam are drawn as stops.
+Optional thumbnails (intensity, or the OPD/transmission of the optics) are sampled on
+the wavefronts of a monochromatic propagation via OpticalModel.run_mono.
 
 Compound optical systems are flattened into one optical axis. Fraunhofer subsystems
 (e.g., a semi-analytic coronagraph) have no distances: they leave the rays unchanged
 and their image-plane optics are drawn at the next geometric focus. Subsystems whose
 beam sizes differ by more than `split_ratio` (e.g., telescope vs. instrument) are drawn
-in separate panels. Planes reached by a negative distance (virtual planes) are greyed.
+in separate panels, unless the panels are given with `split`. Planes reached by a negative distance (virtual planes) are greyed.
 
 Requires plotly, plus kaleido for static (PDF/PNG/SVG) export. Neither is a
 poppy_utils dependency.
@@ -18,8 +19,9 @@ poppy_utils dependency.
 Example
 -------
 >>> from poppy_utils import layout
->>> fig = layout.plot_layout('oap_relay.toml', tiptilt=[(0, 0), (0, 20)],
-...                          thumbnails=['IFP', 'XP'], filename='layout.pdf')
+>>> fig = layout.plot_layout('oap_relay.toml', tiptilt=[(0, 0), (0, 20)], exaggerate=10,
+...                          thumbnails=['IFP', 'XP'], thumbnail_kind=['intensity', 'opd'],
+...                          filename='layout.pdf')
 """
 from math import copysign
 
@@ -39,13 +41,28 @@ except ImportError as err:
 
 COLORS = ['#e63946', '#1d7fd1', '#2a9d8f', '#f4a261', '#8e5bd6']  # one per tip/tilt
 INK, VIRTUAL, DETECTOR = '#2b2d42', '#a0a3b1', '#3d5a98'
-PANEL_PX, THUMB_PX, GAP_PX, THUMB_GAP_PX = 300, 190, 90, 45  # vertical layout, in pixels
+PANEL_PX, THUMB_PX, GAP_PX, THUMB_GAP_PX = 300, 172, 90, 45  # vertical layout, in pixels
+CAPTION_PX, ROW_GAP_PX = 18, 6  # thumbnail caption height and spacing between thumbnail rows
+KINDS = {'intensity': 'Intensity', 'opd': 'OPD', 'transmission': 'Transmission'}  # thumbnail kinds
 LABEL_PX, CHAR_PX = 15, 7  # label row height and approximate character width
 
 
 def _parts(plane):
     """Components of a (possibly compound) optic."""
     return getattr(plane, 'opticslist', [plane])
+
+
+def _np(a):
+    """numpy array from a numpy or cupy array (or scalar)."""
+    return np.asarray(a.get() if hasattr(a, 'get') else a)
+
+
+def _half_aperture(c, axis):
+    """Half-size [m] of a circular or rectangular (unrotated) aperture along `axis`, else None."""
+    if isinstance(c, poppy.CircularAperture):
+        return c.radius.to_value(u.m)
+    if isinstance(c, poppy.RectangleAperture):
+        return (c.width if axis == 'x' else c.height).to_value(u.m) / 2
 
 
 def _flatten(osys):
@@ -56,26 +73,26 @@ def _flatten(osys):
     return systems, planes
 
 
-def _trace(planes, r0, theta):
+def _trace(planes, r0, theta, axis):
     """
     Paraxial trace of the marginal ray (starting at height r0 [m]) and of a chief ray
     entering at angle theta [rad]. Fraunhofer subsystems leave the rays unchanged.
 
-    Returns arrays of marginal and chief ray heights [m] after each plane.
+    Returns arrays of the marginal and chief ray heights [m] after each plane, and of the
+    half-size [m] of the aperture that defines (within 0.1%) or clips the beam (else nan).
     """
     ym, um, yc, uc = r0, 0.0, 0.0, theta
     out = []
     for plane, d, _ in planes:
-        ym, yc = ym + um * (d or 0), yc + uc * (d or 0)
+        ym, yc, stop = ym + um * (d or 0), yc + uc * (d or 0), np.nan
         for c in _parts(plane) if d is not None else []:
-            if isinstance(c, poppy.CircularAperture):
-                r = c.radius.to_value(u.m)
-                if abs(ym) > r:  # vignetting: shrink the marginal ray
-                    um, ym = um * r / abs(ym), copysign(r, ym)
+            r = _half_aperture(c, axis)
+            if r is not None and abs(ym) > r * (1 - 1e-3):  # a stop: shrink the marginal ray to it
+                um, ym, stop = um * min(r / abs(ym), 1), copysign(min(r, abs(ym)), ym), r
             if isinstance(c, poppy.QuadraticLens):
                 f = c.fl.to_value(u.m)
                 um, uc = um - ym / f, uc - yc / f
-        out.append((ym, yc))
+        out.append((ym, yc, stop))
     return np.array(out).T
 
 
@@ -85,6 +102,24 @@ def _next_focus(z, ym, virtual, i):
         if z[k] > z[k - 1] and not virtual[k - 1] and ym[k - 1] != 0 and ym[k - 1] * ym[k] <= 0:
             return z[k - 1] + (z[k] - z[k - 1]) * ym[k - 1] / (ym[k - 1] - ym[k])
     return z[i]
+
+
+def _split(split, planes, zp):
+    """Panels [[plane indices], ...] starting at the given planes: index, name, or z (Quantity)."""
+    names = [[p.name] + [c.name for c in _parts(p)] for p, _, _ in planes]
+    starts = {0}
+    for s in split:
+        if isinstance(s, u.Quantity):
+            starts.add(int(np.argmax(zp >= s.to_value(u.m) - 1e-9)))
+        elif isinstance(s, str):
+            i = next((i for i, n in enumerate(names) if s in n), None)
+            if i is None:
+                raise ValueError(f'split: no plane named {s!r}')
+            starts.add(i)
+        else:
+            starts.add(int(s) % len(planes))
+    b = sorted(starts) + [len(planes)]
+    return [list(range(i, j)) for i, j in zip(b[:-1], b[1:])]
 
 
 def _panels(systems, planes, extent, split_ratio):
@@ -105,30 +140,38 @@ def _panels(systems, planes, extent, split_ratio):
     return [[i for i, p in enumerate(planes) if p[2] in ks] for ks in panels]
 
 
-def _glyph(parts, z, h, span, color):
-    """Schematic symbol for an element made of poppy optics `parts` at z, with half-height h."""
-    stops = [p for p in parts if isinstance(p, poppy.CircularAperture)]
+def _glyph(parts, z, h, span, color, aperture, stopped):
+    """
+    Schematic symbols for an element made of poppy optics `parts` at z, with half-height h [mm].
+    aperture: smallest aperture half-size [mm] (or None); stopped: whether it defines/clips the beam.
+    """
+    out = []
+    plain = all(isinstance(p, (poppy.ScalarTransmission, poppy.CircularAperture, poppy.RectangleAperture))
+                for p in parts)
+    if aperture is not None and (stopped or plain):  # bars outside the aperture; capped if a stop
+        r, top, w = aperture, max(h, 1.2 * aperture), 0.008 * span
+        x, y = [z, z, None, z, z], [r, top, None, -r, -top]
+        if stopped:
+            x, y = x + [None, z - w, z + w, None, z - w, z + w], y + [None, r, r, None, -r, -r]
+        out.append(go.Scatter(x=x, y=y, mode='lines', line=dict(color=color, width=3 if stopped else 1.5)))
+        if plain:
+            return out
     lenses = [p for p in parts if isinstance(p, poppy.QuadraticLens)]
     if any(isinstance(p, poppy.Detector) for p in parts):
         w = 0.012 * span
-        return go.Scatter(x=[z, z + w, z + w, z, z], y=[-h / 3, -h / 3, h / 3, h / 3, -h / 3], mode='lines',
-                          fill='toself', fillcolor=DETECTOR, line_color=DETECTOR)
+        return out + [go.Scatter(x=[z, z + w, z + w, z, z], y=[-h / 3, -h / 3, h / 3, h / 3, -h / 3],
+                                 mode='lines', fill='toself', fillcolor=DETECTOR, line_color=DETECTOR)]
     if lenses:  # arrowheads point outward for converging, inward for diverging
         ends = ['triangle-down', 'triangle-up'][::1 if lenses[0].fl.value > 0 else -1]
-        return go.Scatter(x=[z, z], y=[-h, h], mode='lines+markers', line=dict(color=color, width=2),
-                          marker=dict(symbol=ends, size=11, color=color))
-    if stops and len(stops) == len(parts):  # bars outside the clear aperture
-        r = 1e3 * stops[0].radius.to_value(u.m)
-        top = max(h, 1.2 * r)
-        return go.Scatter(x=[z, z, None, z, z], y=[r, top, None, -r, -top], mode='lines',
-                          line=dict(color=color, width=4))
+        return out + [go.Scatter(x=[z, z], y=[-h, h], mode='lines+markers', line=dict(color=color, width=2),
+                                 marker=dict(symbol=ends, size=11, color=color))]
     if any(p.planetype == poppy.optics.PlaneType.image for p in parts):  # focal-plane mask
-        return go.Scatter(x=[z, z], y=[-h / 4, h / 4], mode='lines', line=dict(color=color, width=4))
-    if all(isinstance(p, poppy.ScalarTransmission) for p in parts):  # plain plane
-        return go.Scatter(x=[z, z], y=[-h, h], mode='lines', line=dict(color=color, width=1.5, dash='dash'))
-    w = 0.006 * span  # anything else (WFE, apodizer, DM, polarizer, ...): thin plate
-    return go.Scatter(x=[z - w, z + w, z + w, z - w, z - w], y=[-h, -h, h, h, -h], mode='lines',
-                      line=dict(color=color, width=1.5))
+        return out + [go.Scatter(x=[z, z], y=[-h / 4, h / 4], mode='lines', line=dict(color=color, width=4))]
+    if plain:  # plain plane
+        return out + [go.Scatter(x=[z, z], y=[-h, h], mode='lines',
+                                 line=dict(color=color, width=1.5, dash='dash'))]
+    # anything else (flat mirror, WFE, apodizer, DM, polarizer, ...): solid line
+    return out + [go.Scatter(x=[z, z], y=[-h, h], mode='lines', line=dict(color=color, width=4))]
 
 
 def _label(names):
@@ -148,20 +191,78 @@ def _stagger(z, labels, units_per_px):
     return rows
 
 
-def _thumb(intensity, floor=1e-4, cmap='inferno'):
-    """Log-stretched RGB image of an intensity array, cropped to the beam."""
-    im = np.asarray(intensity.get() if hasattr(intensity, 'get') else intensity, dtype=float)
-    im = im / im.max()
-    rows, cols = np.nonzero(im > 1e-3)
+def _image(v, cmap, mask=None, bg=(0.94, 0.94, 0.95)):
+    """PIL image of values v in [0, 1] (masked-out pixels in bg), array origin at the bottom."""
+    rgb = colormaps[cmap](np.clip(v, 0, 1))[..., :3]
+    if mask is not None:
+        rgb[~mask] = bg
+    return Image.fromarray(np.flipud((255 * rgb).astype(np.uint8)))
+
+
+def _jones_phasor(j):
+    """
+    Scalar phasor for a Jones matrix (2, 2, ny, nx): rms amplitude, and the phase of its
+    dominant element in the circular basis (e.g., the vortex phase of a vector vortex mask).
+    """
+    U = np.array([[1, 1], [1j, -1j]]) / np.sqrt(2)
+    jc = np.einsum('ai,abyx,bj->ijyx', U.conj(), j, U).reshape(4, *j.shape[2:])
+    dominant = jc[np.argmax((np.abs(jc) ** 2).sum(axis=(1, 2)))]
+    return np.sqrt((np.abs(j) ** 2).sum(axis=(0, 1)) / 2) * np.exp(1j * np.angle(dominant))
+
+
+def _maps(parts, wf, shape):
+    """Amplitude transmission and OPD [m] of optics `parts` (without lens power), sampled on wf."""
+    t, opd = np.ones(shape), np.zeros(shape)
+    for c in parts:
+        if isinstance(c, (poppy.QuadraticLens, poppy.Detector)):
+            continue
+        try:
+            ph = _np(c.get_phasor(wf))
+            ph = np.broadcast_to(_jones_phasor(ph) if ph.ndim == 4 else ph, shape)
+        except Exception:  # not an optic with a phasor on this sampling (e.g., a coordinate transform)
+            continue
+        try:
+            o = np.broadcast_to(_np(c.get_opd(wf)), shape).astype(float)
+        except Exception:  # OPD not on the wavefront's sampling (e.g., FITS, Jones): phase of the phasor
+            o = np.angle(ph) * wf.wavelength.to_value(u.m) / (2 * np.pi)
+        t, opd = t * np.abs(ph), opd + o
+    return t, opd
+
+
+def _thumbs(wfs, parts, kinds, floor=1e-4):
+    """
+    Thumbnails of one plane as (image, note or None), in the order of `kinds`: the intensity of
+    each wavefront in wfs (one per tilt, normalized to the brightest, log-stretched), and/or the
+    OPD and transmission of `parts`. All share one crop around the beams, so shifts show.
+    """
+    ims = [_np(w.intensity).astype(float) for w in wfs]
+    total = sum(ims)
+    rows, cols = np.nonzero(total > 1e-3 * total.max())
     half = int(0.6 * max(np.ptp(rows), np.ptp(cols))) + 8
     cy, cx = (rows.min() + rows.max()) // 2, (cols.min() + cols.max()) // 2
-    im = im[max(cy - half, 0):cy + half, max(cx - half, 0):cx + half]
-    rgb = colormaps[cmap]((np.log10(np.clip(im, floor, 1)) - np.log10(floor)) / -np.log10(floor))
-    return Image.fromarray(np.flipud((255 * rgb[..., :3]).astype(np.uint8)))  # origin lower
+    crop = np.s_[max(cy - half, 0):cy + half, max(cx - half, 0):cx + half]
+    peak = max(im.max() for im in ims)
+    if set(kinds) - {'intensity'}:
+        t, opd = (a[crop] for a in _maps(parts, wfs[0], ims[0].shape))
+    out = []
+    for kind in kinds:
+        if kind == 'intensity':
+            out += [(_image(1 + np.log10(np.clip(im[crop] / peak, floor, 1)) / -np.log10(floor), 'inferno'), None)
+                    for im in ims]
+        elif kind == 'transmission':
+            out.append((_image(t, 'cividis'), None))
+        else:  # OPD within the clear aperture, mean removed
+            m = t > 0 if (t > 0).any() else np.ones_like(t, bool)
+            o = opd - opd[m].mean()
+            lim = np.abs(o[m]).max()
+            note = f'{1e9 * o[m].std():.2g} nm rms, ±{1e9 * lim:.2g}' if lim > 1e-12 else 'flat'
+            out.append((_image(0.5 + o / (2 * max(lim, 1e-12)), 'RdBu_r', m), note))
+    return out
 
 
-def plot_layout(model, tiptilt=(0, 0), axis='y', wavelength=None, thumbnails=None, labels=None, rename=None,
-                filename=None, title=None, width=1100, split_ratio=10):
+def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None, thumbnails=None,
+                thumbnail_kind='intensity', labels=None, rename=None, filename=None, title=None, width=1100,
+                split_ratio=10, split=None):
     """
     Plot the unfolded layout of an optical system.
 
@@ -172,13 +273,22 @@ def plot_layout(model, tiptilt=(0, 0), axis='y', wavelength=None, thumbnails=Non
     tiptilt : tuple or list of tuples
         Input (x, y) tilt(s) in arcsec, as passed to OpticalModel.run_mono. A list
         overlays several beams, e.g. [(0, 0), (0, 30)] for on- and off-axis cases.
-    axis : 'x' or 'y'
+    axis : 'x' or 'y', optional
         Transverse axis to draw; selects the tilt component used for the trace.
+        Default: the axis with the largest tilt ('y' if there is none).
+    exaggerate : float
+        Multiply the tilts by this factor in the ray trace only (thumbnails and hover
+        text use the actual tilts), to make small field offsets visible.
     wavelength : astropy.Quantity, optional
         Wavelength for the thumbnail propagation. Defaults to the model's.
     thumbnails : True, str or list of str, optional
-        Show intensity images for every element (True) or for those containing the
-        named planes, beneath their panel. Multiple tilts are summed incoherently.
+        Show thumbnails for every element (True) or for those containing the named
+        planes, beneath their panel.
+    thumbnail_kind : str or list of str
+        Thumbnail rows: 'intensity' (one row per tilt, normalized to the brightest
+        tilt at each plane), 'opd' (OPD of the element's optics, without lens power,
+        mean removed) and/or 'transmission' (amplitude), sampled on the wavefront at
+        the plane.
     labels : list of str, optional
         Label only the elements containing these planes. Default: label every element.
     rename : dict, optional
@@ -190,6 +300,10 @@ def plot_layout(model, tiptilt=(0, 0), axis='y', wavelength=None, thumbnails=Non
         Figure title and width in pixels.
     split_ratio : float
         Start a new panel when a subsystem's beam size differs by more than this factor.
+    split : list, optional
+        Start a new panel at each of these planes instead: an index into the
+        flattened plane list (shown on hover as #), a plane name, or a distance
+        along the axis (astropy Quantity). Overrides split_ratio.
 
     Returns
     -------
@@ -202,11 +316,19 @@ def plot_layout(model, tiptilt=(0, 0), axis='y', wavelength=None, thumbnails=Non
         raise TypeError('plot_layout requires a Fresnel optical system')
     if isinstance(thumbnails, str):
         thumbnails = [thumbnails]
+    kinds = [thumbnail_kind] if isinstance(thumbnail_kind, str) else list(thumbnail_kind)
+    if set(kinds) - set(KINDS):
+        raise ValueError(f'thumbnail_kind must be among {list(KINDS)}')
 
     # trace the beam(s) along the unfolded axis
     tilts = [tuple(t) for t in np.atleast_2d(tiptilt).tolist()]
+    if axis is None:
+        tx, ty = np.abs(tilts).max(axis=0)
+        axis = 'x' if tx > ty else 'y'
     r0 = model._wf0.w_0.to_value(u.m)
-    rays = [_trace(planes, r0, (t['xy'.index(axis)] * u.arcsec).to_value(u.rad)) for t in tilts]
+    traces = [_trace(planes, r0, (exaggerate * t['xy'.index(axis)] * u.arcsec).to_value(u.rad), axis)
+              for t in tilts]
+    rays, stop = [(ym, yc) for ym, yc, _ in traces], 1e3 * traces[0][2]
     zp = np.cumsum([d or 0 for _, d, _ in planes])
     extent = np.max([np.abs(ym) + np.abs(yc) for ym, yc in rays], axis=0)
     virtual = zp < np.maximum.accumulate(zp) - 1e-9
@@ -214,7 +336,7 @@ def plot_layout(model, tiptilt=(0, 0), axis='y', wavelength=None, thumbnails=Non
              for i, (p, d, _) in enumerate(planes)
              if d is not None or p.planetype == poppy.optics.PlaneType.image}  # skip Fraunhofer pupils
     virtual[[i for i, (_, d, _) in enumerate(planes) if d is None]] = False  # placed at a real focus
-    panels = _panels(systems, planes, extent, split_ratio)
+    panels = _split(split, planes, zp) if split is not None else _panels(systems, planes, extent, split_ratio)
 
     # elements: planes at the same z in a panel, ascending z
     elements = []
@@ -230,14 +352,16 @@ def plot_layout(model, tiptilt=(0, 0), axis='y', wavelength=None, thumbnails=Non
         [i for i in g if not virtual[i]] or g)
     sel = [[(z, g, pick(g)[-1]) for z, g in els if thumbnails and pick(g)] for els in elements]
     wfs = [model.run_mono(wavelength=wavelength, tiptilt=t, return_intermediates=True)[1]
-           for t in tilts] if any(sel) else []
+           for t in (tilts if 'intensity' in kinds else tilts[:1])] if any(sel) else []
+    tags = [tag for k in kinds for tag in ([(f'{t}″', COLORS[j % len(COLORS)]) for j, t in enumerate(tilts)]
+                                           if k == 'intensity' and len(tilts) > 1 else [(KINDS[k], INK)])]
 
     # vertical layout in pixels, top to bottom
     rows_px, y = [], 0
     for k in range(len(panels)):
         y += GAP_PX if k else 0
         rows_px.append([y, y + PANEL_PX])
-        y += PANEL_PX + (THUMB_GAP_PX + THUMB_PX if sel[k] else 0)
+        y += PANEL_PX + (THUMB_GAP_PX + CAPTION_PX + len(tags) * (THUMB_PX + ROW_GAP_PX) if sel[k] else 0)
     total, top_px = y, 70 + (20 if len(panels) > 1 else 0)
     paper = lambda px: 1 - px / total  # noqa: E731
 
@@ -259,7 +383,8 @@ def plot_layout(model, tiptilt=(0, 0), axis='y', wavelength=None, thumbnails=Non
                             xaxis=xa, yaxis=ya)
             for yy in (up, lo):
                 fig.add_scatter(x=zp[line], y=yy, mode='lines', line=dict(color=c, width=2), hoverinfo='skip',
-                                name=f'tilt {t}″', legendgroup=str(j), xaxis=xa, yaxis=ya,
+                                name=f'tilt {t}″' + (f' (×{exaggerate:g} in trace)' if exaggerate != 1 else ''),
+                                legendgroup=str(j), xaxis=xa, yaxis=ya,
                                 showlegend=k == 0 and len(tilts) > 1 and yy is up)
 
         # optic symbols
@@ -267,19 +392,22 @@ def plot_layout(model, tiptilt=(0, 0), axis='y', wavelength=None, thumbnails=Non
         for z, g in els:
             parts = [c for i in g for c in _parts(planes[i][0])]
             color = VIRTUAL if virtual[g].all() else INK
-            glyph = _glyph(parts, z, h, span, color).update(hoverinfo='skip', showlegend=False, xaxis=xa, yaxis=ya)
-            fig.add_trace(glyph)
-            top = max([top] + [abs(v) for v in glyph.y if v is not None])
+            aps = [a for a in (_half_aperture(c, axis) for c in parts) if a is not None]
+            stopped = not np.isnan(stop[g]).all()
+            for glyph in _glyph(parts, z, h, span, color, 1e3 * min(aps) if aps else None, stopped):
+                fig.add_trace(glyph.update(hoverinfo='skip', showlegend=False, xaxis=xa, yaxis=ya))
+                top = max([top] + [abs(v) for v in glyph.y if v is not None])
             i = g[-1]
             names = [planes[j][0].name for j in g]
             texts.append(next((rename[n] for n in names if n in (rename or {})), _label(names)))
             shown.append(labels is None or any(n in labels for n in names))
             lines = [f'<b>{texts[-1]}</b>' + (' (virtual)' if color == VIRTUAL else ''),
-                     '<br>'.join(f'{planes[j][0].name} ({type(planes[j][0]).__name__})' for j in g),
+                     '<br>'.join(f'#{j} {planes[j][0].name} ({type(planes[j][0]).__name__})' for j in g),
                      f'z = {z:.4f} m (Δz = {z - zprev:.4f} m)', f'beam D ≈ {2e3 * abs(rays[0][0][i]):.3f} mm']
             lines += [f'f = {p.fl.to_value(u.m):.4f} m' for p in parts if isinstance(p, poppy.QuadraticLens)]
+            lines += [f'stop: D = {2 * np.nanmin(stop[g]):.3f} mm'] if stopped else []
             if len(tilts) > 1:
-                lines += [f'chief ray {t}″: {1e3 * yc[i]:+.3f} mm' for t, (_, yc) in zip(tilts, rays)]
+                lines += [f'chief ray {t}″: {1e3 * yc[i] / exaggerate:+.3f} mm' for t, (_, yc) in zip(tilts, rays)]
             info.append('<br>'.join(lines))
             zprev = z
 
@@ -318,15 +446,26 @@ def plot_layout(model, tiptilt=(0, 0), axis='y', wavelength=None, thumbnails=Non
             b0 = rows_px[k][1] + THUMB_GAP_PX
             slot = (x1 - x0) / len(sel[k])
             nchar = max(int(slot / (x1 - x0) * (width - 100) / CHAR_PX), 3)  # label length that fits a slot
+            row_top = lambda r: b0 + CAPTION_PX + r * (THUMB_PX + ROW_GAP_PX)  # noqa: E731
+            for r, (tag, c) in enumerate(tags if len(tags) > 1 else []):  # row tags, left of the rows
+                fig.add_annotation(x=0, y=paper(row_top(r) + THUMB_PX / 2), xref='paper', yref='paper',
+                                   text=tag, textangle=-90, showarrow=False, xanchor='right', xshift=-8,
+                                   font=dict(size=11, color=c))
             for j, (z, g, i) in enumerate(sel[k]):
                 xc = x0 + (j + 0.5) * slot
                 name = planes[i][0].name
                 text = (rename or {}).get(name, texts[els.index((z, g))] if thumbnails is True else name)
                 text = text if len(text) <= nchar else text[:nchar - 1] + '…'
                 ims = [next((w for w in ws if w.location.split(' ', 1)[-1] == name), ws[i]) for ws in wfs]
-                fig.add_layout_image(source=_thumb(sum(w.intensity for w in ims)), xref=xa, yref='paper', x=xc,
-                                     y=paper(b0 + 18), sizex=0.9 * slot, sizey=(THUMB_PX - 18) / total,
-                                     xanchor='center', yanchor='top', sizing='contain', layer='above')
+                parts = [c for j in g if virtual[j] == virtual[i] for c in _parts(planes[j][0])]
+                for r, (im, note) in enumerate(_thumbs(ims, parts, kinds)):
+                    fig.add_layout_image(source=im, xref=xa, yref='paper', x=xc, y=paper(row_top(r)),
+                                         sizex=0.9 * slot, sizey=THUMB_PX / total, xanchor='center',
+                                         yanchor='top', sizing='contain', layer='above')
+                    if note:
+                        fig.add_annotation(x=xc, y=paper(row_top(r) + THUMB_PX), xref=xa, yref='paper', text=note,
+                                           showarrow=False, yanchor='bottom', font_size=9,
+                                           bgcolor='rgba(255,255,255,0.75)')
                 fig.add_annotation(x=xc, y=paper(b0), xref=xa, yref='paper', text=text, hovertext=name,
                                    showarrow=False, yanchor='top', font_size=11)
                 fig.add_shape(type='line', x0=z, y0=paper(rows_px[k][1] + 25), x1=xc, y1=paper(b0 - 2),
