@@ -8,10 +8,12 @@ Optional thumbnails (intensity, or the OPD/transmission of the optics) are sampl
 the wavefronts of a monochromatic propagation via OpticalModel.run_mono.
 
 Compound optical systems are flattened into one optical axis. Fraunhofer subsystems
-(e.g., a semi-analytic coronagraph) have no distances: they leave the rays unchanged
-and their image-plane optics are drawn at the next geometric focus. Subsystems whose
-beam sizes differ by more than `split_ratio` (e.g., telescope vs. instrument) are drawn
-in separate panels, unless the panels are given with `split`. Planes reached by a negative distance (virtual planes) are greyed.
+(e.g., a semi-analytic coronagraph) have no distances: they keep the ray heights and the
+chief-ray angle but collimate the beam, as poppy restarts the next Fresnel system with a
+waist at its first plane, and their image-plane optics are drawn at the next geometric
+focus. Subsystems whose beam sizes differ by more than `split_ratio` (e.g., telescope vs.
+instrument) are drawn in separate panels, unless the panels are given with `split`.
+Planes reached by a negative distance (virtual planes) are greyed.
 
 Requires plotly, plus kaleido for static (PDF/PNG/SVG) export. Neither is a
 poppy_utils dependency.
@@ -77,7 +79,7 @@ def _flatten(osys):
 def _trace(planes, r0, theta, axis):
     """
     Paraxial trace of the marginal ray (starting at height r0 [m]) and of a chief ray
-    entering at angle theta [rad]. Fraunhofer subsystems leave the rays unchanged.
+    entering at angle theta [rad]. Fraunhofer subsystems collimate the beam (see module notes).
 
     Returns arrays of the marginal and chief ray heights [m] after each plane, and of the
     half-size [m] of the aperture that defines (within 0.1%) or clips the beam (else nan).
@@ -86,6 +88,7 @@ def _trace(planes, r0, theta, axis):
     out = []
     for plane, d, _ in planes:
         ym, yc, stop = ym + um * (d or 0), yc + uc * (d or 0), np.nan
+        um = 0.0 if d is None else um
         for c in _parts(plane) if d is not None else []:
             r = _half_aperture(c, axis)
             if r is not None and abs(ym) > r * (1 - 1e-3):  # a stop: shrink the marginal ray to it
@@ -227,12 +230,11 @@ def _image(v, cmap, mask=None, circles=(), size=320, bg=(0.94, 0.94, 0.95)):
     return img
 
 
-def _footprint(im):
-    """Centroid (y, x) and radius sqrt(2 <r^2>) [pix] of a beam, over pixels above 1e-3 of its peak."""
+def _centroid(im):
+    """Intensity centroid (y, x) [pix] over pixels above 1e-3 of the peak."""
     w = np.where(im > 1e-3 * im.max(), im, 0)
     y, x = np.indices(im.shape)
-    cy, cx = (w * y).sum() / w.sum(), (w * x).sum() / w.sum()
-    return cy, cx, np.sqrt(2 * (w * ((y - cy) ** 2 + (x - cx) ** 2)).sum() / w.sum())
+    return (w * y).sum() / w.sum(), (w * x).sum() / w.sum()
 
 
 def _jones_phasor(j):
@@ -265,12 +267,13 @@ def _maps(parts, wf, shape):
     return t, opd
 
 
-def _thumbs(wfs, parts, kinds, floor=1e-4):
+def _thumbs(wfs, parts, kinds, radius, floor=1e-4):
     """
     Thumbnails of one plane, in the order of `kinds`: the intensity of each wavefront in wfs (one
     per tilt, normalized to the brightest, log-stretched), and/or the OPD and transmission of
-    `parts` over the optic (transmission > 0), with each beam's footprint as a dashed circle and
-    the color scale set by the illuminated part. All share one crop around the beams.
+    `parts` over the optic (transmission > 0), with each beam's footprint (traced radius [m],
+    centered on its intensity centroid) as a dashed circle and the color scale set by the
+    illuminated part. All share one crop around the beams.
     """
     ims = [_np(w.intensity).astype(float) for w in wfs]
     total = sum(ims)
@@ -282,15 +285,19 @@ def _thumbs(wfs, parts, kinds, floor=1e-4):
     out = []
     if set(kinds) - {'intensity'}:
         t, opd = (a[crop] for a in _maps(parts, wfs[0], ims[0].shape))
-        feet = [(y - y0, x - x0, r, COLORS[j % len(COLORS)]) for j, (y, x, r) in enumerate(map(_footprint, ims))]
+        try:  # footprints only on planes sampled in length units (not image planes in angle units)
+            r = radius / wfs[0].pixelscale.to_value(u.m / u.pixel)
+            feet = [(y - y0, x - x0, r, COLORS[j % len(COLORS)]) for j, (y, x) in enumerate(map(_centroid, ims))]
+        except u.UnitsError:
+            feet = []
         yy, xx = np.indices(t.shape)
         optic = t > 0 if (t > 0).any() else np.ones_like(t, bool)
         inner = binary_erosion(optic, iterations=2)  # without the (partially transmitting) edge pixels
-        lit = inner & np.any([(yy - y) ** 2 + (xx - x) ** 2 <= r ** 2 for y, x, r, _ in feet], axis=0)
+        lit = inner & np.any([(yy - y) ** 2 + (xx - x) ** 2 <= r ** 2 for y, x, r, _ in feet] or [optic], axis=0)
         lit = lit if lit.any() else (inner if inner.any() else optic)
     for kind in kinds:
         if kind == 'intensity':
-            out += [_image(1 + np.log10(np.clip(im[crop] / peak, floor, 1)) / -np.log10(floor), 'inferno')
+            out += [_image(1 + np.log10(np.clip(im[crop] / peak, floor, 1)) / -np.log10(floor), 'viridis')
                     for im in ims]
             continue
         if kind == 'transmission':
@@ -522,7 +529,7 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
                 text = text if len(text) <= nchar else text[:nchar - 1] + '…'
                 ims = [next((w for w in ws if w.location.split(' ', 1)[-1] == name), ws[i]) for ws in wfs]
                 parts = [c for j in g if virtual[j] == virtual[i] for c in _parts(planes[j][0])]
-                for r, im in enumerate(_thumbs(ims, parts, kinds)):
+                for r, im in enumerate(_thumbs(ims, parts, kinds, abs(rays[0][0][i]))):
                     fig.add_layout_image(source=im, xref=xa, yref='paper', x=xc, y=paper(row_top(r)),
                                          sizex=0.9 * slot, sizey=tpx / total, xanchor='center',
                                          yanchor='top', sizing='contain', layer='above')
