@@ -445,9 +445,13 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
                 groups.setdefault(round(zdraw[i], 9), []).append(i)
         elements.append(sorted(groups.items()))
 
-    # thumbnails: (z, group, plane shown): the named plane, or the last real plane in the group
-    pick = lambda g: [i for i in g if planes[i][0].name in thumbnails] if thumbnails is not True else (  # noqa: E731
-        [i for i in g if not virtual[i]] or g)
+    # thumbnails: (z, group, plane shown): the named plane, or the group's last real plane of the
+    # first subsystem in it
+    def pick(g):  # an element can merge a subsystem's planes with a later one's (e.g., after a coronagraph)
+        if thumbnails is not True:
+            return [i for i in g if planes[i][0].name in thumbnails]
+        real = [i for i in g if not virtual[i]] or g
+        return [i for i in real if planes[i][2] == planes[real[0]][2]]  # first subsystem to reach it
     sel = [[(z, g, pick(g)[-1]) for z, g in els if thumbnails and pick(g)] for els in elements]
     wfs = [model.run_mono(wavelength=wavelength, tiptilt=t, return_intermediates=True)[1]
            for t in tilts] if any(sel) else []
@@ -573,7 +577,8 @@ def plot_layout(model, tiptilt=(0, 0), axis=None, exaggerate=1, wavelength=None,
                 text = texts[n] if thumbnails is True or renamed[n] else name
                 text = text if len(text) <= nchar else text[:nchar - 1] + '…'
                 ims = [_intermediate(ws, name, i) for ws in wfs]
-                parts = [c for j in g if virtual[j] == virtual[i] for c in _parts(planes[j][0])]
+                parts = [c for j in g if virtual[j] == virtual[i] and planes[j][2] == planes[i][2]
+                         for c in _parts(planes[j][0])]
                 for r, im in enumerate(_thumbs(ims, parts, kinds, abs(rays[0][0][i]))):
                     if im is None:
                         continue
