@@ -316,7 +316,7 @@ def _thumbs(wfs, parts, kinds, radius, floor=1e-4):
         lit = lit if lit.any() else (inner if inner.any() else optic)
     for kind in kinds:
         if kind == 'intensity':
-            out += [_image(1 + np.log10(np.clip(im[crop] / peak, floor, 1)) / -np.log10(floor), 'viridis')
+            out += [_image(1 + np.log10(np.clip(im[crop] / peak, floor, 1)) / -np.log10(floor), 'inferno')
                     for im in ims]
             continue
         if detector:
@@ -330,7 +330,7 @@ def _thumbs(wfs, parts, kinds, radius, floor=1e-4):
             lo, tol = -hi, 1e-13
         flat = v if kind == 'transmission' else np.full(v.shape, 0.5)  # uniform: absolute transmission
         scaled = (v - lo) / (hi - lo) if hi - lo > tol else flat
-        out.append(_image(scaled, 'cividis' if kind == 'transmission' else 'RdBu_r', optic, feet))
+        out.append(_image(scaled, 'viridis' if kind == 'transmission' else 'RdBu_r', optic, feet))
     return out
 
 
